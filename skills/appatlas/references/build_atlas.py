@@ -13,6 +13,7 @@ self-contained HTML:
 
 Usage: python3 _artifact/build_atlas.py  -> writes _artifact/atlas.html
 """
+import sys
 import base64, json, os, re
 from collections import Counter
 
@@ -29,6 +30,10 @@ def optional_json(name, default):
 
 def discover_sections():
     overrides = optional_json("sections.json", {})
+    if isinstance(overrides, list):  # also accept [{"id": "01-x", "title": "X"}, ...]
+        overrides = {o["id"]: o.get("title", o["id"]) for o in overrides if isinstance(o, dict) and "id" in o}
+    elif not isinstance(overrides, dict):
+        sys.exit("sections.json must be an object {folder: title} or a list of {id, title}")
     sections = {}
     for name in sorted(os.listdir(ROOT)):
         if re.match(r"^\d\d-", name) and os.path.isdir(os.path.join(ROOT, name)):
