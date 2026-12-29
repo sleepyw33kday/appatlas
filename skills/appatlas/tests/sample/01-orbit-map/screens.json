@@ -1,0 +1,31 @@
+[
+  {
+    "section": "01-orbit-map",
+    "id": "01-orbit-map/overview--1440-light",
+    "screenshot": "overview--1440-light.png",
+    "page": "Overview",
+    "title": "Orbit overview",
+    "pageType": "dashboard",
+    "tags": ["map"],
+    "flows": ["explore"],
+    "viewport": 1440,
+    "theme": "light",
+    "coverage": "seen",
+    "capturedAt": "2026-01-02",
+    "links": [
+      {"to": "01-orbit-map/legend", "type": "opens-modal", "via": "Key"},
+      {"to": "24-signal-log/missing", "type": "navigates", "via": "Archive"}
+    ]
+  },
+  {
+    "section": "01-orbit-map",
+    "id": "01-orbit-map/legend",
+    "screenshot": "legend.png",
+    "page": "Overview",
+    "modal": "Key",
+    "title": "Orbit legend",
+    "pageType": "modal",
+    "flows": ["explore"],
+    "links": [{"to": "24-signal-log/pulses", "type": "navigates", "via": "Signals"}]
+  }
+]

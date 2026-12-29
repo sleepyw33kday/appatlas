@@ -13,35 +13,43 @@ self-contained HTML:
 
 Usage: python3 _artifact/build_atlas.py  -> writes _artifact/atlas.html
 """
-import base64, html, json, os, re
+import base64, json, os, re
+from collections import Counter
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 THUMBS = os.path.join(ROOT, "_artifact", "thumbs")
 OUT = os.path.join(ROOT, "_artifact", "atlas.html")
 
-SECTION_TITLES = {
-    "01-onboarding": "Onboarding", "02-pricing-paywall": "Pricing & Paywall",
-    "03-dashboard": "Dashboard", "04-actions": "Actions", "05-prompt-explorer": "Prompt Explorer",
-    "06-mcp-and-api": "MCP & API", "07-monitoring": "Monitoring", "08-sources": "Sources",
-    "09-content-automation": "Content Automation", "10-agent-analytics": "Agent Analytics",
-    "11-brand-hub": "Brand Hub", "12-settings": "Org Settings", "13-misc": "App Shell",
-}
+def optional_json(name, default):
+    try:
+        with open(os.path.join(ROOT, name), encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return default
 
-def stem(fn): return re.sub(r"\.(jpg|jpeg|png|gif)$", "", fn, flags=re.I)
+def discover_sections():
+    overrides = optional_json("sections.json", {})
+    sections = {}
+    for name in sorted(os.listdir(ROOT)):
+        if re.match(r"^\d\d-", name) and os.path.isdir(os.path.join(ROOT, name)):
+            label = re.sub(r"[-_]+", " ", name[3:]).strip().title()
+            sections[name] = overrides.get(name, label or name)
+    return sections
 
-def load_records():
+def load_records(sections):
     recs, warnings = [], []
-    for sec in sorted(SECTION_TITLES):
+    for sec, title in sections.items():
         p = os.path.join(ROOT, sec, "screens.json")
         if not os.path.exists(p):
             continue
         try:
-            data = json.load(open(p))
+            with open(p, encoding="utf-8") as f:
+                data = json.load(f)
         except Exception as e:
             warnings.append(f"{sec}/screens.json parse error: {e}"); continue
         for r in data:
             r.setdefault("section", sec)
-            r.setdefault("sectionTitle", SECTION_TITLES.get(sec, sec))
+            r["sectionTitle"] = title
             if "screenshot" not in r or "id" not in r:
                 warnings.append(f"{sec}: record missing id/screenshot: {r.get('title','?')}"); continue
             thumb = os.path.join(THUMBS, sec, r["screenshot"])
@@ -52,12 +60,13 @@ def load_records():
             recs.append(r)
     return recs, warnings
 
-def load_specs():
+def load_specs(sections):
     specs = {}
-    for sec in SECTION_TITLES:
+    for sec in sections:
         p = os.path.join(ROOT, sec, "spec.md")
         if os.path.exists(p):
-            specs[sec] = open(p).read()
+            with open(p, encoding="utf-8") as f:
+                specs[sec] = f.read()
     return specs
 
 def prune_links(recs, warnings):
@@ -73,13 +82,23 @@ def prune_links(recs, warnings):
     return recs
 
 def main():
-    recs, warnings = load_records()
+    os.makedirs(os.path.dirname(OUT), exist_ok=True)
+    sections = discover_sections()
+    recs, warnings = load_records(sections)
     if not recs:
         print("No screens.json records found. Run the enrichment pass first.")
-        print("Sections looked at:", ", ".join(SECTION_TITLES))
+        print("Sections looked at:", ", ".join(sections))
+        for warning in warnings:
+            print("  -", warning)
         return
     recs = prune_links(recs, warnings)
-    specs = load_specs()
+    specs = load_specs(sections)
+    tabs = optional_json("extra_tabs.json", [])
+    if not isinstance(tabs, list) or not all(
+        isinstance(tab, dict) and all(isinstance(tab.get(k), str) for k in ("title", "html"))
+        for tab in tabs
+    ):
+        raise ValueError("extra_tabs.json must be a list of objects with title and html strings")
 
     # facet counts
     def bump(d, k): d[k] = d.get(k, 0) + 1
@@ -95,11 +114,18 @@ def main():
         "Patterns": sorted(tg.items(), key=lambda kv: (-kv[1], kv[0])),
         "States": sorted(st.items(), key=lambda kv: (-kv[1], kv[0])),
     }
+    for field in ("viewport", "theme", "coverage"):
+        counts = Counter(str(r[field]) for r in recs if r.get(field) not in (None, ""))
+        if counts:
+            facets[field.title()] = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
 
     # strip image out of the JSON payload we hand JS for logic; keep a separate id->dataURI map
-    imgs = {r["id"]: r["d"] for r in recs}
+    imgs = {}
     lean = []
     for r in recs:
+        ext = os.path.splitext(r["screenshot"])[1].lower()
+        fmt = {".png": "png", ".gif": "gif"}.get(ext, "jpeg")
+        imgs[r["id"]] = f"data:image/{fmt};base64,{r['d']}"
         lean.append({k: r[k] for k in r if k != "d"})
 
     def js(o): return json.dumps(o, ensure_ascii=True).replace("</", "<\\/")
@@ -109,17 +135,12 @@ def main():
     nflows = len(fl)
     nlinks = sum(len(r.get("links", []) or []) for r in recs)
 
-    page = TEMPLATE
-    page = page.replace("__SCREENS__", js(lean))
-    page = page.replace("__IMGS__", js(imgs))
-    page = page.replace("__SPECS__", js(specs))
-    page = page.replace("__FACETS__", js(facets))
-    page = page.replace("__TITLES__", js(SECTION_TITLES))
-    page = page.replace("__TOTAL__", str(total)).replace("__NSEC__", str(nsec))
-    page = page.replace("__NTAGS__", str(ntags)).replace("__NFLOWS__", str(nflows))
-    page = page.replace("__NLINKS__", str(nlinks))
+    payload = dict(SCREENS=lean, IMGS=imgs, SPECS=specs, FACETS=facets, TITLES=sections,
+                   TABS=tabs, TOTAL=total, NSEC=nsec, NTAGS=ntags, NFLOWS=nflows, NLINKS=nlinks)
+    # Substitute once so placeholder-like text inside specs or tabs stays literal.
+    page = re.sub(r"__([A-Z]+)__", lambda m: js(payload[m[1]]), TEMPLATE)
 
-    with open(OUT, "w") as f:
+    with open(OUT, "w", encoding="utf-8") as f:
         f.write(page)
     print(f"wrote {OUT}: {os.path.getsize(OUT)/1e6:.1f} MB, {total} screens, {nlinks} links, {ntags} tags")
     if warnings:
@@ -128,7 +149,9 @@ def main():
             print("  -", w)
 
 
-TEMPLATE = r"""<title>AppAtlas viewer</title>
+TEMPLATE = r"""<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>AppAtlas viewer</title>
 <style>
 :root{
   --bg:#0D1216;--panel:#151C22;--panel2:#101720;--ink:#ECEFF2;--muted:#93A0AC;--line:#232E37;
@@ -153,6 +176,8 @@ header.top p{margin:0;color:var(--muted);font-size:13px;max-width:80ch}
 .stat b{color:var(--ink)}
 .layout{display:grid;grid-template-columns:250px 220px 1fr;min-height:calc(100vh - 84px)}
 @media(max-width:1000px){.layout{grid-template-columns:1fr}.rail,.facets{display:none}}
+.layout.extra{grid-template-columns:1fr}
+.layout.extra>.rail,.layout.extra>.facets,.active[hidden]{display:none}
 .rail,.facets{border-right:1px solid var(--line);padding:14px 10px 60px;overflow-y:auto;max-height:calc(100vh - 84px);position:sticky;top:0}
 .rail h2,.facets h2{font-size:10.5px;text-transform:uppercase;letter-spacing:.09em;color:var(--muted);margin:6px 8px;font-weight:600}
 .tnode{display:block;width:100%;text-align:left;background:none;border:0;color:var(--ink);font:inherit;font-size:13px;padding:4px 8px;border-radius:6px;cursor:pointer}
@@ -172,7 +197,7 @@ main{min-width:0;padding:0 20px 80px}
 .toolbar{position:sticky;top:0;z-index:5;background:var(--bg);padding:12px 0 10px;border-bottom:1px solid var(--line);display:flex;gap:10px;align-items:center;flex-wrap:wrap}
 .toolbar input{flex:1 1 200px;max-width:320px;background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:7px 11px;font:inherit;font-size:13px}
 .toolbar input:focus{outline:2px solid var(--accent);outline-offset:1px}
-.vtabs{display:flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+.vtabs{display:flex;flex-wrap:wrap;border:1px solid var(--line);border-radius:8px;overflow:hidden}
 .vtabs button{background:var(--panel);border:0;color:var(--muted);font:inherit;font-size:13px;font-weight:500;padding:7px 14px;cursor:pointer}
 .vtabs button.on{background:var(--accent);color:var(--accent-ink)}
 .count{margin-left:auto;color:var(--muted);font-size:12px;font-variant-numeric:tabular-nums}
@@ -258,6 +283,7 @@ main{min-width:0;padding:0 20px 80px}
     <div class="active" id="active"></div>
     <div id="galleryView"><div class="grid" id="grid"></div></div>
     <div id="flowsView" style="display:none"><div class="flows" id="flows"></div></div>
+    <div id="extraView" hidden></div>
   </main>
 </div>
 
@@ -265,6 +291,7 @@ main{min-width:0;padding:0 20px 80px}
 
 <script>
 const SCREENS=__SCREENS__, IMG=__IMGS__, SPECS=__SPECS__, FACETS=__FACETS__, TITLES=__TITLES__;
+const EXTRA_TABS=__TABS__;
 const byId={}; SCREENS.forEach(s=>byId[s.id]=s);
 // incoming links
 const incoming={}; SCREENS.forEach(s=>(s.links||[]).forEach(l=>{(incoming[l.to]=incoming[l.to]||[]).push({from:s.id,type:l.type,via:l.via})}));
@@ -273,8 +300,9 @@ const el=(t,c,h)=>{const e=document.createElement(t);if(c)e.className=c;if(h!=nu
 // ---- state ----
 let view="gallery";
 let tree=null;                 // {section,page,subtab}
-const sel={"Page types":new Set(),"Flows":new Set(),"Patterns":new Set(),"States":new Set()};
-const FKEY={"Page types":s=>[s.pageType],"Flows":s=>s.flows||[],"Patterns":s=>s.tags||[],"States":s=>s.states||[]};
+const sel=Object.fromEntries(Object.keys(FACETS).map(g=>[g,new Set()]));
+const FKEY={"Page types":s=>[s.pageType||"other"],"Flows":s=>s.flows||[],"Patterns":s=>s.tags||[],"States":s=>s.states||[],
+  "Viewport":s=>[String(s.viewport??"")],"Theme":s=>[String(s.theme??"")],"Coverage":s=>[String(s.coverage??"")]};
 
 // ---- tree ----
 function buildTree(){
@@ -282,7 +310,7 @@ function buildTree(){
   const secs={};
   SCREENS.forEach(s=>{
     const sc=secs[s.section]=secs[s.section]||{title:s.sectionTitle,pages:{},n:0}; sc.n++;
-    const pg=sc.pages[s.page||"—"]=sc.pages[s.page||"—"]||{subs:{},n:0}; pg.n++;
+    const pg=sc.pages[s.page||"\u2014"]=sc.pages[s.page||"\u2014"]||{subs:{},n:0}; pg.n++;
     const key=s.modal?("modal: "+s.modal):(s.subtab||"");
     if(key){const sb=pg.subs[key]=pg.subs[key]||0; pg.subs[key]++;}
   });
@@ -308,7 +336,7 @@ function buildTree(){
   });
 }
 function mkNode(label,n,fn){
-  const b=el("button","tnode",label+' <span class="n">'+n+'</span>');
+  const b=el("button","tnode",esc(label)+' <span class="n">'+n+'</span>');
   b.dataset.k=label; b.onclick=e=>{e.stopPropagation();e.preventDefault();fn();}; return b;
 }
 function setTree(t){
@@ -324,7 +352,7 @@ function buildFacets(){
     const wrap=el("div","fgroup"); wrap.appendChild(el("h2",null,g));
     const row=el("div","chiprow");
     FACETS[g].forEach(([val,c])=>{
-      const chip=el("button","fchip",val+' <span class="c">'+c+'</span>'); chip.dataset.g=g; chip.dataset.v=val;
+      const chip=el("button","fchip",esc(val)+' <span class="c">'+c+'</span>'); chip.dataset.g=g; chip.dataset.v=val;
       chip.onclick=()=>{sel[g].has(val)?sel[g].delete(val):sel[g].add(val);render();};
       row.appendChild(chip);
     });
@@ -348,7 +376,7 @@ function render(){
   const fs=filtered();
   document.getElementById("count").textContent=fs.length+" / "+SCREENS.length+" screens";
   renderActive();
-  if(view==="gallery")renderGallery(fs); else renderFlows(fs);
+  if(view==="gallery")renderGallery(fs); else if(view==="flows")renderFlows(fs);
 }
 function renderActive(){
   const a=document.getElementById("active"); a.innerHTML="";
@@ -357,12 +385,12 @@ function renderActive(){
   Object.keys(sel).forEach(g=>sel[g].forEach(v=>items.push({label:v,clear:()=>{sel[g].delete(v);render();}})));
   if(!items.length)return;
   a.appendChild(el("span","lbl","Active:"));
-  items.forEach(it=>{const p=el("button","pill",it.label+" ×");p.onclick=it.clear;a.appendChild(p);});
+  items.forEach(it=>{const p=el("button","pill",esc(it.label)+" &times;");p.onclick=it.clear;a.appendChild(p);});
   const c=el("button","pill clear","Clear all");c.onclick=()=>{tree=null;Object.keys(sel).forEach(g=>sel[g].clear());render();};a.appendChild(c);
 }
 function tagChips(s){
-  const out=[]; if(s.pageType)out.push('<span class="tag pt">'+s.pageType+'</span>');
-  (s.tags||[]).slice(0,3).forEach(t=>out.push('<span class="tag">'+t+'</span>')); return out.join("");
+  const out=[]; if(s.pageType)out.push('<span class="tag pt">'+esc(s.pageType)+'</span>');
+  (s.tags||[]).slice(0,3).forEach(t=>out.push('<span class="tag">'+esc(t)+'</span>')); return out.join("");
 }
 function renderGallery(fs){
   const g=document.getElementById("grid"); g.innerHTML="";
@@ -370,7 +398,7 @@ function renderGallery(fs){
   const frag=document.createDocumentFragment();
   fs.forEach(s=>{
     const c=el("figure","card");
-    c.innerHTML='<img loading="lazy" src="data:image/jpeg;base64,'+IMG[s.id]+'" alt="'+esc(s.title)+'"><div class="cap"><div class="t">'+esc(s.title)+'</div><div class="m">'+tagChips(s)+'</div></div>';
+    c.innerHTML='<img loading="lazy" src="'+IMG[s.id]+'" alt="'+esc(s.title)+'"><div class="cap"><div class="t">'+esc(s.title)+'</div><div class="m">'+tagChips(s)+'</div></div>';
     c.onclick=()=>openSheet(s.id); frag.appendChild(c);
   });
   g.appendChild(frag);
@@ -382,9 +410,12 @@ function openSheet(id){
   const s=byId[id]; if(!s)return;
   document.getElementById("sh-title").textContent=s.title;
   const bd=document.getElementById("sh-bd");
-  let h='<img src="data:image/jpeg;base64,'+IMG[id]+'" alt="'+esc(s.title)+'">';
+  let h='<img src="'+IMG[id]+'" alt="'+esc(s.title)+'">';
   h+='<div class="kv">';
   h+='<div class="k">Section</div><div>'+esc(s.sectionTitle||s.section)+'</div>';
+  for(const key of ["viewport","theme","coverage","capturedAt"]){
+    if(s[key]!=null)h+='<div class="k">'+(key==="capturedAt"?"Captured":key[0].toUpperCase()+key.slice(1))+'</div><div>'+esc(String(s[key]))+'</div>';
+  }
   if(s.page)h+='<div class="k">Page</div><div>'+esc(s.page)+(s.subtab?(' &middot; '+esc(s.subtab)):'')+(s.modal?(' &middot; modal: '+esc(s.modal)):'')+'</div>';
   h+='<div class="k">Page type</div><div><span class="tag pt">'+esc(s.pageType||'other')+'</span></div>';
   if((s.flows||[]).length)h+='<div class="k">Flows</div><div class="chips">'+s.flows.map(f=>'<span class="tag">'+esc(f)+'</span>').join('')+'</div>';
@@ -393,7 +424,7 @@ function openSheet(id){
   h+='</div>';
   if(s.summary)h+='<p style="color:var(--muted);margin:0 0 4px">'+esc(s.summary)+'</p>';
   if((s.features||[]).length){h+='<div class="sec-h">Features</div><div class="chips">'+s.features.map(f=>'<span class="tag">'+esc(f)+'</span>').join('')+'</div>';}
-  if((s.tags||[]).length){h+='<div class="sec-h">Pattern tags</div><div class="chips">'+s.tags.map(f=>'<button class="tag" style="cursor:pointer" onclick="jumpTag(\''+f.replace(/'/g,"")+'\')">'+esc(f)+'</button>').join('')+'</div>';}
+  if((s.tags||[]).length){h+='<div class="sec-h">Pattern tags</div><div class="chips">'+s.tags.map(f=>'<button class="tag" style="cursor:pointer" onclick="jumpTag(this.textContent)">'+esc(f)+'</button>').join('')+'</div>';}
   if((s.elements||[]).length){
     h+='<div class="sec-h">Elements</div><div class="el">';
     s.elements.forEach(e=>{h+='<div class="r"><div class="ty">'+esc(e.type||'')+'</div><div class="lb">'+esc(e.label||'')+'</div><div class="bh">'+esc(e.behavior||'')+'</div></div>';});
@@ -406,7 +437,7 @@ function openSheet(id){
   bd.innerHTML=h; bd.scrollTop=0;
   document.getElementById("sheet").classList.add("open");
 }
-function linkRow(tid,type,via){const t=byId[tid];if(!t)return '';return '<a href="#" onclick="openSheet(\''+tid.replace(/'/g,"")+'\');return false"><img src="data:image/jpeg;base64,'+IMG[tid]+'"><span class="et">'+esc(type||'')+'</span><span>'+esc(t.title)+'</span>'+(via?'<span class="via">'+esc(via)+'</span>':'')+'</a>';}
+function linkRow(tid,type,via){const t=byId[tid];if(!t)return '';return '<a href="#" data-id="'+esc(tid)+'" onclick="openSheet(this.dataset.id);return false"><img src="'+IMG[tid]+'"><span class="et">'+esc(type||'')+'</span><span>'+esc(t.title)+'</span>'+(via?'<span class="via">'+esc(via)+'</span>':'')+'</a>';}
 function jumpTag(t){document.getElementById("sheet").classList.remove("open");Object.keys(sel).forEach(g=>sel[g].clear());tree=null;if(FACETS["Patterns"].some(x=>x[0]===t))sel["Patterns"].add(t);setView("gallery");render();}
 document.getElementById("sh-x").onclick=()=>document.getElementById("sheet").classList.remove("open");
 document.getElementById("sheetbg").onclick=()=>document.getElementById("sheet").classList.remove("open");
@@ -449,12 +480,31 @@ function layoutGraph(nodes,visibleIds){
   const NS="http://www.w3.org/2000/svg"; const svg=document.createElementNS(NS,"svg"); svg.setAttribute("width",W);svg.setAttribute("height",H);
   nodes.forEach(n=>(n.links||[]).forEach(l=>{ if(!pos[n.id]||!pos[l.to])return; const a=pos[n.id],b=pos[l.to]; const x1=a.x+150,y1=a.y+38,x2=b.x,y2=b.y+38; const p=document.createElementNS(NS,"path"); const mx=(x1+x2)/2; p.setAttribute("d","M"+x1+" "+y1+" C"+mx+" "+y1+" "+mx+" "+y2+" "+x2+" "+y2); if(l.type==="related"||l.type==="back"||l.type==="expands")p.setAttribute("stroke-dasharray","4 4"); svg.appendChild(p); }));
   wrap.appendChild(svg);
-  nodes.forEach(n=>{const g=el("div","gnode");g.style.left=pos[n.id].x+"px";g.style.top=pos[n.id].y+"px";g.innerHTML='<img src="data:image/jpeg;base64,'+IMG[n.id]+'"><div class="gl">'+esc(n.title)+'</div>';g.onclick=()=>openSheet(n.id);wrap.appendChild(g);});
+  nodes.forEach(n=>{const g=el("div","gnode");g.style.left=pos[n.id].x+"px";g.style.top=pos[n.id].y+"px";g.innerHTML='<img src="'+IMG[n.id]+'"><div class="gl">'+esc(n.title)+'</div>';g.onclick=()=>openSheet(n.id);wrap.appendChild(g);});
   return wrap;
 }
 
 // ---- view switch ----
-function setView(v){view=v;document.querySelectorAll(".vtabs button").forEach(b=>b.classList.toggle("on",b.dataset.v===v));document.getElementById("galleryView").style.display=v==="gallery"?"":"none";document.getElementById("flowsView").style.display=v==="flows"?"":"none";render();}
+const tabBar=document.querySelector(".vtabs"), extraView=document.getElementById("extraView");
+EXTRA_TABS.forEach((tab,i)=>{
+  const button=el("button");
+  button.dataset.v="extra-"+i;
+  button.textContent=tab.title;
+  tabBar.appendChild(button);
+});
+function setView(v){
+  view=v;
+  tabBar.querySelectorAll("button").forEach(b=>b.classList.toggle("on",b.dataset.v===v));
+  document.getElementById("galleryView").hidden=v!=="gallery";
+  document.getElementById("flowsView").style.display=v==="flows"?"":"none";
+  const extra=v.startsWith("extra-");
+  document.querySelector(".layout").classList.toggle("extra",extra);
+  extraView.hidden=!extra;
+  // Only trusted, self-contained local tab bodies are HTML.
+  extraView.innerHTML=extra?EXTRA_TABS[Number(v.slice(6))].html:"";
+  for(const id of ["q","count","active"])document.getElementById(id).hidden=extra;
+  render();
+}
 document.querySelectorAll(".vtabs button").forEach(b=>b.onclick=()=>setView(b.dataset.v));
 document.getElementById("q").addEventListener("input",render);
 

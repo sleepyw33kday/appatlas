@@ -58,6 +58,12 @@ Marketing surfaces: `hero` · `cta` · `footer` · `faq`
 
 Edge direction is source → target. The flow graph groups nodes by `flows` (or `section` when a screen has no flow) and draws these edges; `navigates`/`cta`/`sub-page` shape the tree-like flow, `related` shows cross-links.
 
+## COVERAGE (one evidence tag per screen or feature)
+
+`seen` · `documented` · `inferred` · `unreachable` · `untested` · `skipped-privacy` · `skipped-terms`
+
+Use the separate `coverage` field. See [coverage.md](coverage.md) for evidence requirements and feature verdicts. A gate can be a `gated` UI state with `seen` coverage. Width and theme are separate capture facets.
+
 ## Extending the taxonomy
 
 If ≥3 screens across a crawl need a value that isn't here, add it (don't ship 3 synonyms). If it recurs across *apps*, it belongs in the "common" tiers so the cross-app index stays coherent. Record additions in the crawl's `README` so the taxonomy evolution is auditable.

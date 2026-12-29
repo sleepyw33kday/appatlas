@@ -88,6 +88,10 @@ Or point it at a mobile build:
 
 > AppAtlas our iOS app in the simulator — every tab, every setting, and a browsable atlas at the end.
 
+## Look-only research mode
+
+Ask for `mode: look-only` to study an app or website through read-only navigation. First check [terms](skills/appatlas/references/terms-check.md) and agree on a privacy skip list. Agents summarize observations across viewport sizes, record gates without bypassing them, and leave the atlas local unless you explicitly approve publication after a privacy check. See the [full rules](skills/appatlas/references/look-only-mode.md). The existing walkthrough remains `full`.
+
 ## Requirements
 
 - **Claude Code** with the **Claude-in-Chrome** browser tools (for web apps).

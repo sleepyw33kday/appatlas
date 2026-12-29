@@ -1,0 +1,13 @@
+[
+  {
+    "section": "24-signal-log",
+    "id": "24-signal-log/pulses",
+    "screenshot": "pulses.png",
+    "page": "Pulses",
+    "title": "Pulse history",
+    "pageType": "list",
+    "flows": ["explore"],
+    "states": ["empty"],
+    "links": []
+  }
+]
